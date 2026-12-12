@@ -1,169 +1,99 @@
 # lean-buildtools
 
-Keep Lean builds within a memory budget, see which declarations cost the most,
-and try compile-checked module splits and import reductions.
+Axiom policy and declaration profiles for **Lean 4.35.0**, run through standard
+Lake. Requires Python 3.11+; profiling also needs a C compiler. There are no
+Python dependencies or installation step.
 
-This is a small alpha project. It supports **Lean 4.35.0**, **macOS and Linux**,
-and **Python 3.11+**. A C compiler is needed to build the bundled instrumentation
-plugin on first use. There are no Python runtime dependencies.
+Add a pinned Lake Git dependency (a local Git remote is fine internally):
 
-## Install
-
-With Lean 4.35.0 available through Elan and a C compiler on your path:
-
-```sh
-git clone https://github.com/CrocSwap/lean-buildtools.git
-cd lean-buildtools
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-lean-buildtools --help
+```lean
+require «lean-buildtools» from git "/path/to/lean-buildtools" @ "<exact commit>"
 ```
 
-For locally built wheels and source archives, see the
-[release instructions](docs/releasing.md).
+Commit `lean-toolchain`, `lakefile.lean` and `lake-manifest.json`. Resolve normal
+imports with Lake `require`s; obtain Mathlib with `lake exe cache get`.
+Never construct `LEAN_PATH` overlays or copy compiled artifacts.
 
-For development, use `python -m pip install -e .`. Wheels and source distributions
-both include the plugin's Lean/C sources. The plugin is compiled locally for your
-toolchain and cached under `~/Library/Caches/lean-buildtools` on macOS or
-`${XDG_CACHE_HOME:-~/.cache}/lean-buildtools` on Linux. Set
-`LEAN_BUILDTOOLS_CACHE` to override that location. Installation directories are
-never used as writable caches.
+## Gate
 
-Try the dependency-free [hello tutorial](docs/tutorial.md) first.
-For SSH builds, see [remote execution](docs/remotes.md).
-For body-based transitive axiom checks and stale private-import summaries, see
-[axiom audits](docs/axioms.md).
-Use [selective caller refresh](docs/refresh.md) to plan dependent rebuilds and
-repeat the audit afterwards.
+Create `gate.json`, naming the root package and every active source root. A root
+can be a `.lean` file or a directory; directory roots expand recursively. Set
+`src_dir` when the library uses a non-root source directory.
 
-## Commands
-
-```sh
-lean-buildtools build MyProject.Heavy --project /path/to/project
-lean-buildtools profile MyProject/Heavy.lean --project /path/to/project --output /tmp/heavy-profile
-lean-buildtools report /tmp/heavy-profile --project /path/to/project --sort rss_delta_bytes
-lean-buildtools audit tools/roots.json --project /path/to/project --output /tmp/axiom-audit
-lean-buildtools refresh-plan /tmp/axiom-audit --project /path/to/project --changed-module MyProject.Leaf --output tools/refresh-plan
-lean-buildtools refresh tools/refresh-plan/plan.json --project /path/to/project --output /tmp/refreshed
-lean-buildtools profile-batch tools/batch.json --project /path/to/project --output /tmp/batch
-lean-buildtools build MyProject.Heavy --project /path/to/project --remote builder
-lean-buildtools split MyProject/Heavy.lean --project /path/to/project --profile /tmp/heavy-profile/profile.json --output /tmp/heavy-split
-lean-buildtools trim MyProject/Heavy.lean --project /path/to/project --output /tmp/heavy-trim
+```json
+{"package":"MyProject", "source_roots":["MyProject.lean", "MyProject"]}
 ```
 
-`build` runs `lake build <target>`. `profile` elaborates a single source using
-already compiled imports, without replacing its cached olean. Both record command
-boundaries; `profile` also writes a ranked report automatically. Source paths are
-relative to `--project`, and each output directory must be new. The Python module
-entry point, `python -m lean_buildtools`, accepts the same commands.
-
-`audit` reads already compiled artifacts and compares actual transitive proof
-dependencies with imported axiom summaries, including private imports.
-`refresh-plan` selects affected callers within the audited roots; `refresh`
-compiles that ordered plan and audits again. These commands require coherent,
-matching precompiled providers; see [axioms](docs/axioms.md) and
-[refresh](docs/refresh.md) for their manifests and limits.
-
-`profile-batch` compiles an explicitly ordered JSON list of source paths, with
-`--source-root` for layouts such as `sources/`. It stops at the first failure.
-With `--remote builder`, builds, profiles, batches, audits and refreshes use a
-[configured SSH host](docs/remotes.md); batches share one sync, job and lease.
-
-Defaults are one compiler thread, `-M1400`, a 300 second wall limit, RSS samples
-every 0.1 seconds, and an early stop at 85% of the cap. A growth trend projecting
-that threshold within three seconds can also stop the process once declaration
-elaboration begins, using samples collected after that point. The RSS threshold
-remains active during imports and startup. Adjust these with
-`--memory`, `--threads`, `--timeout`, `--interval`, `--stop-fraction`, and `--horizon`.
-`--horizon 0` disables projection while retaining the RSS threshold; `--timeout 0`
-disables the wall limit. Projection is conservative and can stop a brief proof-time ramp.
-Use repeatable `--lean-arg=-DmaxHeartbeats=100000` arguments for explicit compiler
-options; thread and memory caps still override conflicting flags.
-
-The wrapper sets `LAKE_OVERRIDE_LEAN`, serializes compiler children within a run,
-replaces conflicting thread/memory flags, and checks the actual executed child's
-OS argv. `build.json` records the result. A cached build reports `cached_only`
-without claiming that a compiler was observed. Limits and RSS monitoring apply
-to the compiler process, not aggregate memory across native evaluation, C compilation,
-linking, or separate toolkit invocations. This is a build supervisor, not an OS sandbox.
-
-## Profiles and proposals
-
-`profile.json` and `profile.tsv` rank declarations by wall time, raw heartbeats,
-and resident-memory deltas. One `maxHeartbeats` unit is 1,000 raw heartbeats.
-The JSON also contains sampled peak RSS and unfinished commands. RSS includes
-mapped data; a boundary delta is retained process memory, not total allocations.
-Short-lived peaks can fall between samples. Check the compile exit status in
-`build.json` before treating a report as a successful compile.
-
-The plugin makes declaration elaboration synchronous for measurement. Custom
-elaborators can bypass command-boundary instrumentation; process caps still apply,
-but declaration attribution may be missing. Run this on trusted Lean projects:
-compilation can execute project code.
-
-**Splitting and import trimming are experimental.** `split` balances contiguous
-declaration groups by measured time, compiles the proposed parts and an original-path
-re-export, and checks named declarations through a consumer. It declines private
-declarations, mutual blocks, and initializers. It cannot split a single expensive proof.
-
-`trim` tries import deletions and then up to eight narrower transitive providers
-per surviving import. Use `--max-candidates 0` for deletion checks only. Its result
-is greedy, not globally minimal. Changing public re-exports may affect downstream
-modules even when the edited module compiles.
-
-Both commands stage `sources/`, `proposal.json`, and `proposal.patch` without
-changing source by default. Inspect them before using `--write`. Applying a proposal
-checks that the original source has not changed, stages complete files, and replaces
-the original file last. The operation is not a multi-file transaction across a
-machine crash. Proposal trials keep their compiler logs and require existing import
-artifacts. Linux uses independent copies when reflinks are unavailable; macOS copying
-uses APFS clones. Large providers can require substantial scratch space.
-
-## Optional policies
-
-General builds allow work-in-progress proofs and normal dependency compilation.
-Stricter workflows can opt in:
-
 ```sh
-lean-buildtools build MyProject.Heavy --deny-sorry --no-mathlib-build --no-cache
+lake run lean-buildtools/source-scan
+lake run lean-buildtools/gate
 ```
 
-- `--deny-sorry` promotes Lean's sorry warning to an error.
-- `--no-mathlib-build` refuses Mathlib source compilation.
-- `--no-cache` disables Lake's build-artifact downloads.
+The full gate scans own sources, cleans **only the root package**, builds its
+ordinary default target with Lake downloads disabled, then reads every active
+module and its full transitive imports, including private declaration bodies.
+It recomputes axiom reachability for every own theorem/definition/opaque/axiom.
+Cached axiom summaries are not used for acceptance. Missing declarations,
+ambiguous bodies, incomplete extraction and unsafe dependencies beneath theorems
+fail closed. Equation-lemma replicas require exact statement/universe/`all`
+identity; every replica's proof dependencies are checked. This includes Lean's
+reserved numeric, `eq_def` and `eq_unfold` equation names; arbitrary names do not
+receive this treatment.
 
-`--lean-path` prepends a colon-separated precompiled search path. Use complete,
-matching module providers rather than individual olean overlays.
+Only `propext`, `Classical.choice`, `Quot.sound` are allowed. `AXIOMS.md` may
+record exact, maintainer-approved exceptions with date, reason and removal plan.
+Native-evaluation and sorry axioms cannot be excepted. See the policy parser
+and source-scan JSON for implementation-boundary reviews.
 
-`snapshot SOURCE DESTINATION` creates an independent project copy using APFS
-cloning or Linux reflinks where available, with a normal-copy fallback on Linux.
-It excludes root build archives, `.git`, and report directories, and rejects
-external symlinks/path dependencies. If a dependency lives beside your project,
-copy the containing workspace instead. Custom build layouts may need a manual copy.
+`archive/`, `.lake/` and `.git/` are excluded from the own-source scan. Lake
+upstream dependencies are checked through imported bodies. Keep maintained
+vendored source outside `.lake/`, where it is scanned. Archived code must never
+be imported. Default targets and `source_roots` must describe the full active
+closure. Fresh default-build products must exactly match the source inventory;
+omitted independent libraries and unbuilt listed modules are gate failures.
 
-## native-proof-tools (experimental)
+Reports go to a new `.lake/diagnostics/gate-*` directory. `--output DIR` selects
+another new directory. `--incremental` is diagnostic and explicitly reports
+that no fresh build was performed. Sources, policy and artifact hashes are
+checked for changes during collection. With explicit separate timing opt-in, the fresh default build and all checks have a hard 600-second deadline. Configuration preflight, source scanning and raw-body collection/checking share a separate 300-second deadline; compilation is timed separately. Without opt-in, build and checks retain the legacy combined 300-second deadline. Timeout fails the receipt and stops only the
+gate's owned subprocess groups.
 
-The optional [native/](native/README.md) Lean package supplies explicit theorem
-rule sets, selected state/frame simplification, bounded cases and equality
-transport for a supplied invariant. It builds independently of the Python
-package and has no external model dependency.
+Lake executable roots come from native Lake metadata. Each executable is checked against its actual compiler import closure, so independent executable `main` declarations remain separate. Every executable declaration is still checked; library namespace conflicts and library imports of executable contexts fail.
 
-It is a small helper library: instruction semantics, access permissions, ABI
-contracts, loop invariants and whole-program composition remain the caller's
-work. It provides no general symbolic executor, whole-loop automation or measured
-proof-authoring speedup. Python wheels exclude it; the source distribution and
-repository include it. See its [usage guide](native/USAGE.md).
+Only the standard budgets above are accepted; any other `budget_s` value in `gate.json` is rejected.
 
-## Development and releases
+For a short package-local command, define a `script gate` that spawns
+`lake run lean-buildtools/gate`.
+Gate execution is an always-run script, never a cached build receipt.
+
+## Profiler
 
 ```sh
-python -m pip install -e .
-python -m unittest discover -s tests -v
+lake run lean-buildtools/profile MyProject/Heavy.lean
+lake run lean-buildtools/report .lake/diagnostics/profile-123 --sort peak_rss_bytes
 ```
 
-CI exercises the installed wheel with Lean 4.35.0 on macOS/Python 3.14 and
-Linux/Python 3.11. See [contributing](CONTRIBUTING.md),
-[release instructions](docs/releasing.md), and [changelog](CHANGELOG.md).
+The profiler builds its monitor as an ordinary Lake native module, uses Lake's
+resolved imports, and elaborates one source without replacing its build output.
+It emits command wall time, raw heartbeats and boundary RSS in `profile.json`
+and `profile.tsv`. One `maxHeartbeats` unit is 1,000 raw heartbeats. RSS deltas
+measure retained process memory, not allocations; command-boundary RSS may miss
+short peaks. Profiling synchronizes elaboration for attribution and therefore
+is not a measure of a normal parallel build. Whole-build peak memory should be measured
+externally, e.g. with a cgroup.
 
-Licensed under [Apache-2.0](LICENSE).
+## Scope and development
+
+The active package contains only gate policy/collection and profiling. Custom
+remote jobs, leases, RSS killing/projection, DAG/resume, split/trim, seeds,
+cohorts, refresh/recheck and snapshots are retired; see [archive](archive/README.md).
+Use standard Lake dependencies/build/cache.
+
+```sh
+lake build
+python3 -m unittest discover -s tests -v
+```
+
+This rework is local and unpublished. Apache-2.0 licensed.
+
+Projects opt in to separate timing with `"timing_model": "separate_build_gate_v1"` in gate.json. Until switch-over, the absent field retains the legacy combined300-second gate behavior. Freshness, source, artifact and axiom checks are unchanged.
